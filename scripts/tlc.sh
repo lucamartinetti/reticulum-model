@@ -7,9 +7,9 @@ cfg="$(realpath "$1")"; shift
 # specs/MC_Line.held.cfg checks specs/MC_Line.tla: the model module is the
 # part of the file name before the first dot.
 base="$(basename "$cfg")"
-tla="$(dirname "$cfg")/${base%%.*}.tla"
+tla="${TLC_MODULE:-$(dirname "$cfg")/${base%%.*}.tla}"   # TLC_MODULE: a module elsewhere
 name="${base%.cfg}"
-meta="$root/runs/$name-$(date +%Y%m%d-%H%M%S)"
+meta="$root/runs/$name-$(date +%Y%m%d-%H%M%S)-$$"
 mkdir -p "$meta"
 # TLC keeps its state queue and fingerprints on disk there: gigabytes for a
 # big check, and of no use once it has finished or been stopped.

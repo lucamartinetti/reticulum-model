@@ -15,15 +15,18 @@ Line numbers are `RNS/Transport.py` at that commit.
   routing works normally.
 
 Severity was set after the real-code runs, which showed what heals each
-finding. In the model a node marks a path unresponsive without the path
-request the real code sends with the mark; that request heals F3 whenever the
-destination answers, so F3 went from High to Medium.
+finding. The first model marked a path unresponsive without the path request
+the real code sends with the mark; that request heals F3 whenever the
+destination answers, so F3 went from High to Medium. The model now sends it
+too (see [COVERAGE.md](COVERAGE.md) for how the model was checked against
+the code).
 
 ## Summary
 
 | ID | Severity | What happens | Needs | Lasts until | Model check | Real code | Proposed fix in the model |
 |---|---|---|---|---|---|---|---|
 | F3 | Medium | Two nodes route a destination to each other | A link request through the node next to the destination goes unanswered (destination briefly out of reach, or its proof lost); a late copy of the same announce from downstream | the destination is heard again (its next announce, or an answer to a path request) | `MC_Line.unresponsive` | `F3` reproduced, `F3-control` no loop | `feasible-unresp`: passes |
+| F7 | Medium | A leaf answers other nodes' path requests and becomes their next hop: black hole | A leaf (no transport) hears two path requests for a destination within 45 s; the requester takes the leaf's answer before a transport node's copy | the destination announces again | `MC_Diamond.batched` | `F7` reproduced, `F7-control` reaches d | `leaf-no-answer`: passes |
 | F6 | Medium | A path response on a shared channel closes a loop through the responder | A node on the channel without a path (crash, expiry, or F3's mark) overhears an answer from a node that routes through it | the destination announces again | `MC_Lora.overheard` | `F6` reproduced, `F6-control` no loop | none yet (still loops with all fixes) |
 | F2 | Medium | An announce stops at a node that asked for a path at the wrong moment | A path request reaching a neighbour while that neighbour waits to pass the announce on | the destination announces again, or nodes behind ask themselves | `MC_Line.held` | `F2` reproduced, `F2-control` passed on | `pass-on-after-pr`: passes |
 | F1 | Low | An announce stops at the first node | The destination answers a path request and announces in the same second | as F2 | `MC_Line.same-second` | `F1` reproduced, `F1-control` passed on | `pass-on-after-pr`: passes |
@@ -50,11 +53,16 @@ Topologies:
   `a` and `b` are transport nodes, `c` is a leaf, `d` hosts the destination.
 - *LoRa* (`MC_Lora.tla`): `d --p1-- a`, and `a`, `b`, `c` (all transport nodes)
   on one shared channel.
+- *Ring* (`MC_Ring.tla`): `d --p1-- a`, and `a`, `b`, `c` (all transport
+  nodes) in a triangle of point-to-point links: two ways round.
+- *Diamond* (`MC_Diamond.tla`): `d` reaches the leaf `c` two ways, through
+  `a` and through `b` (transport nodes).
 
-Sanity checks: `MC_Line.baseline` (nothing lost, expired or restarted, no
-path requests) passes: no loops, and every node learns the newest announce.
-`MC_Lora.lossy` (one loss, one path request, no restarts or expiry) is meant
-to show no loop on the shared channel.
+Sanity checks (all pass): `MC_Line.baseline`, `MC_Ring.baseline` and
+`MC_Diamond.baseline` (nothing lost, expired or restarted, no path requests):
+no loops, no black holes, every node learns the newest announce, and the
+next announce repairs everything. The other checks and what they show are
+listed in [COVERAGE.md](COVERAGE.md#model-checks).
 
 Reading a trace: `#2 em=3` is the destination's second announce, emitted at
 second 3; `via a` is the transport id in the header; `path[a]` is `a`'s path
@@ -63,6 +71,85 @@ its announce table entry (`tries` = retries, `heard` = local rebroadcasts
 heard).
 
 ---
+
+## F7. A leaf answers path requests for others: black hole (Medium)
+
+A node without transport (a leaf: a phone, a laptop, a sensor) does not
+forward packets for others (:2375). It still keeps path requests for
+destinations it does not host. The first request with a new tag marks the
+destination as in flight for 45 s (:2240); a leaf never answers from its
+path table (:4025 needs transport), so the mark stays. Every further request
+with another tag in those 45 s is batched: its interface waits in
+`discovery_path_requests` (:2246-2257). When the leaf next accepts an
+announce for the destination, it answers each waiting interface at once with
+a path response that carries its own transport identity (:2812-2836),
+transport or not. A requester that takes the answer routes through the leaf,
+which drops the packets.
+
+The answer is the announce the network already has, one hop longer. A later
+copy of that same announce, even one straight from the destination, is
+already in the requester's path entry, so it cannot replace it (:2621).
+The black hole lasts until the destination announces again.
+
+What it takes on the real code:
+
+- *Two requests.* A leaf hears two path requests for the destination with
+  different tags within 45 s: two nodes looking for the same destination, or
+  one node asking twice (an application retrying, or a transport node's
+  rediscovery after a failed link). On a shared channel every leaf in range
+  hears them, and whether the leaf has a path itself does not matter.
+- *The leaf's answer first.* The requester takes the leaf's answer before it
+  hears the announce from a transport node: its own copy is slower, as in the
+  counterexample (`b`'s direct link to `d` is slower than the way through `a`
+  and `c`), or lost.
+
+Proposed fix (`leaf-no-answer`): keep and answer waiting requests only where
+transport is enabled. With it `MC_Diamond.batched.fixed` passes. (The same
+black hole also shows up with both ways to the leaf in gateway mode,
+`MC_Diamond.gateway`, where transport nodes search for the path themselves.)
+
+<details><summary>Counterexample (MC_Diamond.batched)</summary>
+
+```
+ 1. DestAnnounce: d sends announce #1 em=1 hops=0 -> a@m1, b@m2; clock = 2
+ 2. RecvAnn: a gets announce #1 em=1 hops=0 on m1; path[a]: via d 1h on m1 [#1@1]; at[a]: rebroadcast #1 hops=1 tries=0 heard=0
+ 3. RequestPath: b sends PR#1 from b -> c@m4, d@m2; prPending = {'d': False, 'c': False, 'b': True, 'a': False}
+ 4. RecvPR: c gets PR#1 from b on m4
+ 5. RequestPath: b sends PR#2 from b -> c@m4, d@m2
+ 6. RecvPR: c gets PR#2 from b on m4
+ 7. Rebroadcast: a sends announce #1 em=1 hops=1 via a -> c@m3, d@m1; at[a]: rebroadcast #1 hops=1 tries=1 heard=0
+ 8. RecvAnn: c gets announce #1 em=1 hops=1 via a on m3; c sends announce #1 em=1 hops=2 via c (path response) -> b@m4; path[c]: via a 2h on m3 [#1@1]
+ 9. RecvAnn: b gets announce #1 em=1 hops=2 via c (path response) on m4; path[b]: via c 3h on m4 [#1@1]
+
+final paths: d: -; c: via a 2h on m3 [#1@1]; b: via c 3h on m4 [#1@1]; a: via d 1h on m1 [#1@1]
+```
+</details>
+
+**Real code:** `.venv/bin/python -m harness.repro F7` reproduces it, and
+continues past the counterexample: `d`'s own announce then reaches `b` and is
+rejected, and a data packet from `b` stops at `c`. `F7-control`, with one
+request only, gives `b` its direct path, and the packet reaches `d`.
+
+<details><summary>Real-code run (F7)</summary>
+
+```
+d announces: announce #1 em=1796659012 hops=0
+a receives announce #1 em=1796659012 hops=0 from d on m1
+b asks for a path to d
+c receives path request from b from b on m4
+b asks for a path to d
+c receives path request from b from b on m4
+c waits with requests from ['m4']
+a jobs (+6 s): sends announce #1 em=1796659012 hops=1 via a on m1; sends announce #1 em=1796659012 hops=1 via a on m3
+c receives announce #1 em=1796659012 hops=1 via a from a on m3
+b receives announce #1 em=1796659012 hops=2 via c (path response) from c on m4
+b receives announce #1 em=1796659012 hops=0 from d on m2
+paths now: a: via d (1 hops); b: via c (3 hops); c: via a (2 hops)
+c receives data for d via c hops=0 from b on m4
+a packet for d from b goes b -> c
+F7: REPRODUCED (14.1 s): b's path is via c, which does not forward: data goes b -> c and stops; d's own announce #1 was rejected as already seen
+```
+</details>
 
 ## F3. A path marked unresponsive takes back its own announce: loop (Medium)
 

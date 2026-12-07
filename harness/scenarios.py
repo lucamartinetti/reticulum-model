@@ -13,6 +13,14 @@ LORA = {"p1": {"d", "a"}, "L": {"a", "b", "c"}}
 LORA_TRANSPORT = {"a", "b", "c"}
 
 
+DIAMOND = {"m1": {"d", "a"}, "m2": {"d", "b"}, "m3": {"a", "c"}, "m4": {"b", "c"}}
+DIAMOND_TRANSPORT = {"a", "b"}
+
+
+def diamond(log):
+    return Net(DIAMOND, DIAMOND_TRANSPORT, "d", log=log)
+
+
 def line(log):
     return Net(LINE, LINE_TRANSPORT, "d", log=log)
 
@@ -21,20 +29,28 @@ def lora(log):
     return Net(LORA, LORA_TRANSPORT, "d", shared={"L"}, log=log)
 
 
-def probe(net, sender):
-    """Send a data packet towards d from sender and walk it hop by hop."""
+def probe(net, sender, anywhere=False):
+    """Send a data packet towards d from sender and walk it hop by hop.
+
+    anywhere: the data packet may overtake other packets in flight (else
+    only the first packet in each queue is looked at)."""
     net.call(sender, "send_data", net.dest)
     hops, at = [sender], sender
     for _ in range(8):
         moved = False
         for (s, m, r), q in list(net.chan.items()):
             if s == at and q:
-                pkt = net.pending(s, m, r)[0]
-                if pkt.ptype == 0 and pkt.dest.hex() == net.dest:
+                pkts = net.pending(s, m, r)
+                idx = [i for i, p in enumerate(pkts) if p.ptype == 0 and p.dest.hex() == net.dest]
+                if not anywhere:
+                    idx = idx[:1] if idx and idx[0] == 0 else []
+                if idx:
+                    pkt = pkts[idx[0]]
                     if pkt.tid is not None and net.name(pkt.tid) != r:
-                        net.chan[(s, m, r)].popleft()      # addressed to someone else on the medium
+                        with net.lock:
+                            del net.chan[(s, m, r)][idx[0]]   # addressed to someone else on the medium
                         continue
-                    net.deliver(s, m, r)
+                    net.deliver_at(s, m, r, idx[0])
                     hops.append(r)
                     at, moved = r, True
                     break
@@ -251,6 +267,39 @@ def f6_overheard(log, control=False):
         net.close()
 
 
+def f7_leaf_answers(log, control=False):
+    """F7: a leaf holding batched path requests answers them itself: black hole."""
+    net = diamond(log)
+    try:
+        ann = net.announce()                        # d's announce goes to a and b; b's copy is slow
+        net.deliver("d", "m1", "a")
+        net.request_path("b")                       # b asks twice (a retry, or a rediscovery)
+        net.deliver("b", "m4", "c")                 # c (not a transport node) has no path: in flight
+        if not control:
+            net.request_path("b")
+            net.deliver("b", "m4", "c")             # the second request waits at c for an announce
+        st = net.call("c", "observe", net.dest)
+        net.step(f"c waits with requests from {st['disc'] or 'nobody'}")
+        net.tick("a", 6.0)                          # a passes d's announce on, to c
+        net.deliver("a", "m3", "c")
+        while net.pending("c", "m4", "b"):
+            net.deliver("c", "m4", "b")             # c's answer, if any, reaches b
+        net.deliver("d", "m2", "b")                 # now d's own announce reaches b
+        net.show_routes()
+        route = net.route("b")
+        hops = probe(net, "b", anywhere=True)
+        net.step(f"a packet for d from b goes {' -> '.join(hops)}")
+        stuck = route is not None and route[0] == "c" and hops[-1] != "d"
+        if control:
+            return not stuck and hops[-1] == "d", f"control: b's path {route}, data {hops}"
+        if not stuck:
+            return False, f"b's path {route}, data {hops}"
+        return True, (f"b's path is via c, which does not forward: data goes {' -> '.join(hops)} and stops; "
+                      f"d's own announce {net.label(ann.blob)} was rejected as already seen")
+    finally:
+        net.close()
+
+
 SCENARIOS = {
     "F1": f1_same_second,
     "F1-control": lambda log: f1_same_second(log, control=True),
@@ -263,4 +312,6 @@ SCENARIOS = {
     "F5": f5_restart,
     "F6": f6_overheard,
     "F6-control": lambda log: f6_overheard(log, control=True),
+    "F7": f7_leaf_answers,
+    "F7-control": lambda log: f7_leaf_answers(log, control=True),
 }
