@@ -11,8 +11,11 @@ tla="$(dirname "$cfg")/${base%%.*}.tla"
 name="${base%.cfg}"
 meta="$root/runs/$name-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$meta"
+# TLC keeps its state queue and fingerprints on disk there: gigabytes for a
+# big check, and of no use once it has finished or been stopped.
+trap 'rm -rf "$meta"' EXIT
 cd "$(dirname "$tla")"
-exec java -XX:+UseParallelGC -Xss4m ${TLC_JAVA_OPTS:-} \
+java -XX:+UseParallelGC -Xss4m ${TLC_JAVA_OPTS:-} \
     -cp "$root/tools/tla2tools.jar:$root/tools/CommunityModules-deps.jar" \
     tlc2.TLC -workers "${TLC_WORKERS:-auto}" -metadir "$meta" -config "$cfg" \
     -deadlock -noGenerateSpecTE "$@" "$tla"

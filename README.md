@@ -5,7 +5,9 @@ the reference implementation (RNS 1.6.1, commit `f55c0c6`), and checked with
 TLC to find orderings of events where routing goes wrong.
 
 What it found so far is in [FINDINGS.md](FINDINGS.md). Findings come from
-the model; each says whether it has also been seen on the real code.
+the model, and each is then replayed on the real code: running reference
+instances, unmodified routing code, with a harness choosing the order of
+events.
 
 ## Running it
 
@@ -13,7 +15,7 @@ Java 17+ and `curl`. Nothing is installed globally.
 
 ```sh
 scripts/fetch-tools.sh       # TLA+ tools v1.8.0 + CommunityModules, checked by SHA-256
-scripts/fetch-ref.sh         # the reference source at f55c0c6 into ref/ (to read, not run)
+scripts/fetch-ref.sh         # the reference source at f55c0c6 into ref/ (read by people, run by the harness)
 scripts/check.sh             # every check in specs/*.cfg against its expected result
 scripts/check.sh specs/MC_Line.held.cfg          # one check
 scripts/tlc.sh specs/MC_Line.held.cfg            # TLC itself, full output
@@ -33,6 +35,46 @@ TLC's JSON trace).
   restarts, path requests, ...), the invariants, and an `EXPECT:` line.
 - `specs/*.fixed.cfg`: the same check with the proposed fixes switched on
   (the `Fixes` constant; `{}` is the reference behaviour).
+- `harness/`: the replay harness (below). `scenarios.py` has one scenario
+  per finding, following its counterexample step by step.
+
+## Replaying on the real code
+
+A counterexample is only as good as the model, so each finding is also
+replayed on the reference itself. Python 3 (tested with 3.14).
+
+```sh
+scripts/fetch-ref.sh
+scripts/setup-harness.sh                  # .venv with the reference's pinned dependencies
+.venv/bin/python -m harness.repro         # every scenario
+.venv/bin/python -m harness.repro F3 F3-control
+```
+
+Each node is one Reticulum instance in its own process, started from
+`ref/Reticulum` with transport on or off as in the model, and joined to the
+others by harness interfaces instead of real ones. Nothing moves on its own:
+
+- a packet an instance sends waits in a first-in-first-out queue per sender,
+  medium and receiver, until the scenario delivers it or drops it (a loss);
+- `Transport.jobs()` (rebroadcasts and retries, path request answers, link
+  and path timeouts) runs only when the scenario ticks that instance, after
+  moving its clock forward by the given seconds; the threads it starts to
+  send are waited for;
+- a crash kills the process and starts it again on the same directory, so
+  the identity stays and the tables saved at a clean shutdown are not there.
+
+What differs from a normal start, all in `harness/node.py`: `time.time()`
+inside RNS reads a clock the harness can move; the job loop runs on demand
+instead of every 250 ms; inbound packets are handled at once
+(`Transport.USE_INBOUND_QUEUE = False`, a switch the reference has); the
+interfaces run at 10 Mbit/s with ingress control off, so the announce cap
+never holds anything back. The routing code is the reference's, unchanged.
+
+A scenario ends by reading the real tables (path, announce, held announces)
+and, for loops, by sending a data packet and following it hop by hop. It
+prints each step and `REPRODUCED` or `NOT REPRODUCED`, and writes the steps to
+`runs/repro-<ID>.txt`. A `-control` scenario is the same without the trigger;
+"reproduced" there means routing worked normally.
 
 ## How the model sees a network
 

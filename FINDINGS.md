@@ -3,30 +3,44 @@
 Model: `specs/Routing.tla`. Reference: Reticulum (RNS) 1.6.1, commit `f55c0c6`.
 Line numbers are `RNS/Transport.py` at that commit.
 
-**Status:** every finding below is reproduced in the model (`scripts/check.sh
-specs/<check>.cfg` prints the same trace) and was checked by reading the
-source. **None has been reproduced on running reference instances yet**; a
-replay harness for that is being built. Severity is provisional until then.
+**Status:** every finding is reproduced twice:
+
+- in the model: `scripts/check.sh specs/<check>.cfg` prints the trace shown
+  under each finding;
+- on the real code: `.venv/bin/python -m harness.repro <ID>` runs one
+  unmodified RNS 1.6.1 instance per node and replays the same steps, with
+  the harness choosing the order of deliveries, losses and timer runs (see
+  [README](README.md#replaying-on-the-real-code)). Where a finding needs a
+  trigger, a control run (`<ID>-control`) does the same steps without it, and
+  routing works normally.
+
+Severity was set after the real-code runs, which showed what heals each
+finding. In the model a node marks a path unresponsive without the path
+request the real code sends with the mark; that request heals F3 whenever the
+destination answers, so F3 went from High to Medium.
 
 ## Summary
 
-| ID | Severity | What happens | Needs | Lasts until | Model check | Proposed fix in the model |
-|---|---|---|---|---|---|---|
-| F3 | High | Two nodes route a destination to each other | A link request through a node next to the destination times out; a later copy of the same announce from downstream | the destination announces again, or the paths expire | `MC_Line.unresponsive` | `feasible-unresp`: passes |
-| F6 | Medium | A path response on a shared channel closes a loop through the responder | A node on the channel without a path (crash, expiry, or F3's mark) | as F3 | `MC_Lora.overheard` | none yet (still loops with all fixes) |
-| F2 | Medium | An announce stops at a node that asked for a path at the wrong moment | A path request reaching a neighbour while that neighbour waits to pass the announce on | the destination announces again, or nodes behind ask themselves | `MC_Line.held` | `pass-on-after-pr`: passes |
-| F1 | Low | An announce stops at the first node | The destination answers a path request and announces in the same second | as F2 | `MC_Line.same-second` | `pass-on-after-pr`: passes |
-| F4 | Low | An older announce cancels the retry of a newer one | Two announces of a destination in flight, and a lost packet | the destination announces again | `MC_Line.foreign-cancel` | `same-announce`: passes |
-| F5 | Design | A crashed node takes back its own announce: loop | A crash or power loss | as F3 | `MC_Line.restart` | n/a |
+| ID | Severity | What happens | Needs | Lasts until | Model check | Real code | Proposed fix in the model |
+|---|---|---|---|---|---|---|---|
+| F3 | Medium | Two nodes route a destination to each other | A link request through the node next to the destination goes unanswered (destination briefly out of reach, or its proof lost); a late copy of the same announce from downstream | the destination is heard again (its next announce, or an answer to a path request) | `MC_Line.unresponsive` | `F3` reproduced, `F3-control` no loop | `feasible-unresp`: passes |
+| F6 | Medium | A path response on a shared channel closes a loop through the responder | A node on the channel without a path (crash, expiry, or F3's mark) overhears an answer from a node that routes through it | the destination announces again | `MC_Lora.overheard` | `F6` reproduced, `F6-control` no loop | none yet (still loops with all fixes) |
+| F2 | Medium | An announce stops at a node that asked for a path at the wrong moment | A path request reaching a neighbour while that neighbour waits to pass the announce on | the destination announces again, or nodes behind ask themselves | `MC_Line.held` | `F2` reproduced, `F2-control` passed on | `pass-on-after-pr`: passes |
+| F1 | Low | An announce stops at the first node | The destination answers a path request and announces in the same second | as F2 | `MC_Line.same-second` | `F1` reproduced, `F1-control` passed on | `pass-on-after-pr`: passes |
+| F4 | Low | An older announce cancels the retry of a newer one | Two announces of a destination in flight, and a lost packet | the destination announces again | `MC_Line.foreign-cancel` | `F4` reproduced, `F4-control` retried | `same-announce`: passes |
+| F5 | Design | A crashed node takes back its own announce: loop | A crash or power loss | the destination announces again | `MC_Line.restart` | `F5` reproduced | n/a |
 
 Severity:
 
-- **High**: normal operation, no fault or lost packet needed, and traffic to
-  the destination is lost for as long as it lasts.
-- **Medium**: needs a timing window or a common fault, with the same kind of
-  effect; or makes another finding much easier to hit.
-- **Low**: needs a fault and a coincidence together, or only weakens the
-  recovery from lost packets.
+- **High**: happens in normal operation, with nothing lost, restarted or out
+  of reach, and traffic to the destination is lost. None so far.
+- **Medium**: one common event is enough (a restart, a destination out of
+  reach for a few seconds, a path request at the wrong moment), and the effect
+  stays until the destination announces again: a loop, so traffic to it is
+  lost, or an announce that stops spreading, so nodes further on keep an old
+  path or none.
+- **Low**: needs a lost packet and a coincidence together, or only weakens
+  the recovery from lost packets.
 - **Design**: how Reticulum is meant to work (no route withdrawal), listed so
   the others can be told apart from it.
 
@@ -50,21 +64,32 @@ heard).
 
 ---
 
-## F3. A path marked unresponsive takes back its own announce: loop (High)
+## F3. A path marked unresponsive takes back its own announce: loop (Medium)
 
 `a` is one hop from `d`. A link request through `a` is never proved, so `a`
-marks its path unresponsive (:1140-1162). Then `a` hears `b`'s copy of the same
+marks its path unresponsive (:1135-1152). Then `a` hears `b`'s copy of the same
 announce, which `b` got from `a`. For the same emission time, an unresponsive
 path takes the announce from any neighbour at any hop count (:2675-2681). `a`
 now routes to `d` through `b`, and `b` through `a`. Packets for `d` go round
-once and are dropped by the duplicate filter. No crash, expiry or lost packet
-is needed.
+once and are dropped by the duplicate filter.
 
-On a point-to-point link `b`'s own rebroadcast usually arrives before the link
-request times out, so the late copy has to come from somewhere else: a retry
-held back by the announce cap, or a path response from another node after
-`a` asks again (`a` sends a path request right after the mark). F6 shows the
-latter on a shared channel.
+What it takes on the real code:
+
+- *The mark.* A link request through `a` goes unanswered: `d` is out of reach
+  for a few seconds, or its proof is lost. This is the case the mark is
+  meant for (`d` may have moved).
+- *A late copy.* With the mark, `a` also asks for a path on every interface
+  except the one the link request came from (:1167-1170, :4274-4296). If `d`
+  answers, its path response is a new announce and replaces everything, so
+  the loop stays only while `d` stays silent. After that, nobody asks again
+  (every node has a path) until `d` announces.
+- *Timing.* `b`'s retry of its rebroadcast comes 5.5 s after its first copy
+  (:980); `a` waits at least 6 s per hop for the proof (:2439-2440,
+  `Reticulum.py:143`).
+  On a fast link the retry gets there first and nothing happens
+  (`F3-control`). The late copy needs a delay: an announce queued behind the
+  announce cap on a slow interface, or a copy from another neighbour. In the
+  replay it waits in the channel behind the link request.
 
 Proposed fix (`feasible-unresp`): an unresponsive path takes the same
 announce only from a different neighbour that is strictly closer (hops no
@@ -90,14 +115,57 @@ final paths: d: -; c: -; a: via b 3h on m2 [#1@1,#2@2]; b: via a 2h on m2 [#2@2]
 ```
 </details>
 
+**Real code:** `.venv/bin/python -m harness.repro F3` reproduces it. `F3-control`, where `b`'s retry reaches `a` before the link request times out, has no loop.
+
+<details><summary>Real-code run (F3)</summary>
+
+```
+d announces: announce #1 em=1796655296 hops=0
+a receives announce #1 em=1796655296 hops=0 from d on m1
+a jobs (+1 s): sends announce #1 em=1796655296 hops=1 via a on m1; sends announce #1 em=1796655296 hops=1 via a on m2
+b receives announce #1 em=1796655296 hops=1 via a from a on m2
+d receives announce #1 em=1796655296 hops=1 via a from a on m1
+b jobs (+1 s): sends announce #1 em=1796655296 hops=2 via b on m2; sends announce #1 em=1796655296 hops=2 via b on m3
+c receives announce #1 em=1796655296 hops=2 via b from b on m3
+a receives announce #1 em=1796655296 hops=2 via b from b on m2
+c opens a link to d
+b receives link request for d via b hops=0 from c on m3
+b jobs (+6 s): sends announce #1 em=1796655296 hops=2 via b on m2; sends announce #1 em=1796655296 hops=2 via b on m3
+a receives link request for d via a hops=1 from b on m2
+c receives announce #1 em=1796655296 hops=2 via b from b on m3
+d receives link request for d hops=2 from a on m1
+d goes out of reach for a while: its link proof and anything sent to it are lost
+LOST: proof for 02fbe3da hops=0 d->a on m1
+a jobs (+8 s): sends path request from a on m1
+a's path is marked unresponsive: True; a asks for a path again on: m1
+LOST: path request from a a->d on m1
+a receives announce #1 em=1796655296 hops=2 via b from b on m2
+paths now: a: via b (3 hops); b: via a (2 hops); c: via b (3 hops)
+a receives data for d via a hops=0 from b on m2
+b receives data for d via b hops=1 from a on m2
+a receives data for d via a hops=2 from b on m2
+a packet for d from b goes b -> a -> b -> a and is dropped
+F3: REPRODUCED (19.4 s): loop a -> b -> a; probe went b -> a -> b -> a
+```
+</details>
+
 ## F6. On a shared channel the responder's own next hop overhears a path response (Medium)
 
 The "next hop is the requestor" check (:4040) keeps a node from answering the
 node it routes through. On a LoRa channel the answer to `b` is heard by
 everyone, including `c`'s own next hop `a`. Having lost its path (a restart
 here; F3's unresponsive mark does the same), `a` takes `c`'s path response:
-`a` through `c`, `c` through `a`. The `feasible-unresp` fix does not cover it
-(`MC_Lora.overheard.fixed` still loops); a fix is still to be designed.
+`a` through `c`, `c` through `a`.
+
+The window is wide. `c` answers from its path table, so any path request for
+`d` on the channel after `a` restarts and before `d` announces again will do.
+And nothing asks `d`: on interfaces in `full` mode (the default) `a` does not
+pass on a path request for a destination it does not know (:3992-3999;
+recursive path requests are off by default). So the loop stays until `d`
+announces again.
+
+The `feasible-unresp` fix does not cover it (`MC_Lora.overheard.fixed` still
+loops); a fix is still to be designed.
 
 <details><summary>Counterexample (MC_Lora.overheard)</summary>
 
@@ -113,6 +181,26 @@ here; F3's unresponsive mark does the same), `a` takes `c`'s path response:
  9. RecvAnn: a gets announce #1 em=1 hops=2 via c (path response) on L; path[a]: via c 3h on L [#1@1]
 
 final paths: d: -; c: via a 2h on L [#1@1]; a: via c 3h on L [#1@1]; b: -
+```
+</details>
+
+**Real code:** `.venv/bin/python -m harness.repro F6` reproduces it. `F6-control`, where `a` does not restart, has `a` keep its path through `d`: no loop.
+
+<details><summary>Real-code run (F6)</summary>
+
+```
+b asks for a path to d
+d announces: announce #1 em=1796655381 hops=0
+a receives announce #1 em=1796655381 hops=0 from d on p1
+a jobs (+1 s): sends announce #1 em=1796655381 hops=1 via a on L; sends announce #1 em=1796655381 hops=1 via a on p1
+c receives announce #1 em=1796655381 hops=1 via a from a on L
+c receives path request from b from b on L
+c answers b from its table (held announce: yes)
+a crashes and starts again (path table lost, identity kept)
+c jobs (+1 s): sends announce #1 em=1796655381 hops=2 via c (path response) on L
+a receives announce #1 em=1796655381 hops=2 via c (path response) from c on L
+paths now: a: via c (3 hops); b: no path; c: via a (2 hops)
+F6: REPRODUCED (14.6 s): loop a -> c -> a: a took c's path response to b
 ```
 </details>
 
@@ -153,6 +241,33 @@ final paths: d: -; c: -; a: via d 1h on m1 [#1@1]; b: via a 2h on m2 [#1@1]
 ```
 </details>
 
+**Real code:** `.venv/bin/python -m harness.repro F2` reproduces it. `F2-control`, where nobody asks for a path, has `b` pass the announce on to `c`.
+
+<details><summary>Real-code run (F2)</summary>
+
+```
+d announces: announce #1 em=1796655285 hops=0
+a receives announce #1 em=1796655285 hops=0 from d on m1
+a waits to pass it on: announce table hops=1 retries=0
+b asks for a path to d
+a receives path request from b from b on m2
+a answers with a path response and holds the announce: held=yes
+c receives path request from b from b on m3
+a jobs (+1 s): sends announce #1 em=1796655285 hops=1 via a (path response) on m2
+b receives announce #1 em=1796655285 hops=1 via a (path response) from a on m2
+a jobs (+1 s): sends announce #1 em=1796655285 hops=1 via a on m1; sends announce #1 em=1796655285 hops=1 via a on m2
+b receives announce #1 em=1796655285 hops=1 via a from a on m2
+d receives announce #1 em=1796655285 hops=1 via a from a on m1
+a jobs (+6 s): sends announce #1 em=1796655285 hops=1 via a on m1; sends announce #1 em=1796655285 hops=1 via a on m2
+b receives announce #1 em=1796655285 hops=1 via a from a on m2
+d receives announce #1 em=1796655285 hops=1 via a from a on m1
+b jobs (+1 s): sends nothing
+b jobs (+6 s): sends nothing
+paths now: a: via d (1 hops); b: via a (2 hops); c: no path
+F2: REPRODUCED (2.6 s): b got the announce (path response, then the held broadcast) but never passed it on; c has a path: False
+```
+</details>
+
 ## F1. A path response and an announce in the same second: the announce stops (Low)
 
 `a` asks for a path; `d` answers, then announces in the same second. `a` takes
@@ -184,6 +299,28 @@ final paths: d: -; c: -; a: via d 1h on m1 [#1@2]; b: -
 ```
 </details>
 
+**Real code:** `.venv/bin/python -m harness.repro F1` reproduces it. `F1-control`, where `d` announces one second later, has `a` pass the announce on to `b`.
+
+<details><summary>Real-code run (F1)</summary>
+
+```
+d announces: announce #1 em=1796655272 hops=0
+LOST: announce #1 em=1796655272 hops=0 d->a on m1
+(the warm-up announce #1 is lost, so nobody knows d yet)
+a asks for a path to d
+d receives path request from a from a on m1
+d announces: announce #2 em=1796655283 hops=0
+path response emitted at 1796655283, announce at 1796655283: same second
+a receives announce #3 em=1796655283 hops=0 (path response) from d on m1
+a receives announce #2 em=1796655283 hops=0 from d on m1
+a jobs (+1 s): sends nothing
+a jobs (+6 s): sends nothing
+b receives path request from a from a on m2
+paths now: a: via d (1 hops); b: no path; c: no path
+F1: REPRODUCED (11.1 s): a has a path from the path response, dropped the same-second announce and passed nothing on; b has a path: False
+```
+</details>
+
 ## F4. An older announce cancels the retry of a newer one (Low)
 
 `a` waits to retry `d`'s newer announce. It hears `b` pass on `d`'s *older*
@@ -211,6 +348,28 @@ final paths: d: -; c: -; a: via d 1h on m1 [#1@2,#2@3]; b: via a 2h on m2 [#1@2]
 ```
 </details>
 
+**Real code:** `.venv/bin/python -m harness.repro F4` reproduces it. `F4-control`, where the older announce from `b` does not reach `a`, has `a` retry the newer one, and `b` gets it.
+
+<details><summary>Real-code run (F4)</summary>
+
+```
+d announces: announce #1 em=1796655326 hops=0
+a receives announce #1 em=1796655326 hops=0 from d on m1
+a jobs (+1 s): sends announce #1 em=1796655326 hops=1 via a on m1; sends announce #1 em=1796655326 hops=1 via a on m2
+d announces: announce #2 em=1796655333 hops=0
+a receives announce #2 em=1796655333 hops=0 from d on m1
+b receives announce #1 em=1796655326 hops=1 via a from a on m2
+a jobs (+1 s): sends announce #2 em=1796655333 hops=1 via a on m1; sends announce #2 em=1796655333 hops=1 via a on m2
+b jobs (+1 s): sends announce #1 em=1796655326 hops=2 via b on m2; sends announce #1 em=1796655326 hops=2 via b on m3
+a receives announce #1 em=1796655326 hops=2 via b from b on m2
+a's pending retry of the newer announce: GONE
+LOST: announce #2 em=1796655333 hops=1 via a a->b on m2
+a jobs (+6 s): sends nothing
+b has the newer announce: False
+F4: REPRODUCED (6.5 s): the older announce ended a's retry of the newer one; with its first copy lost, b keeps the older one
+```
+</details>
+
 ## F5. After a crash a node takes back its own announce: loop (Design)
 
 `a` crashes after passing `d`'s announce to `b`, then hears `b`'s copy and,
@@ -233,11 +392,34 @@ final paths: d: -; c: -; a: via b 3h on m2 [#1@1]; b: via a 2h on m2 [#1@1]
 ```
 </details>
 
+**Real code:** `.venv/bin/python -m harness.repro F5` reproduces it.
+
+<details><summary>Real-code run (F5)</summary>
+
+```
+d announces: announce #1 em=1796655369 hops=0
+a receives announce #1 em=1796655369 hops=0 from d on m1
+a jobs (+1 s): sends announce #1 em=1796655369 hops=1 via a on m1; sends announce #1 em=1796655369 hops=1 via a on m2
+b receives announce #1 em=1796655369 hops=1 via a from a on m2
+a crashes and starts again (path table lost, identity kept)
+b jobs (+1 s): sends announce #1 em=1796655369 hops=2 via b on m2; sends announce #1 em=1796655369 hops=2 via b on m3
+a receives announce #1 em=1796655369 hops=2 via b from b on m2
+paths now: a: via b (3 hops); b: via a (2 hops); c: no path
+a receives data for d via a hops=0 from b on m2
+b receives data for d via b hops=1 from a on m2
+a receives data for d via a hops=2 from b on m2
+a packet for d from b goes b -> a -> b -> a and is dropped
+F5: REPRODUCED (11.7 s): loop a -> b -> a; probe went b -> a -> b -> a
+```
+</details>
+
 ---
 
 ## Still to do
 
-- Reproduce F1–F6 on running reference instances (replay harness).
 - A fix for F6.
+- F3 and F2 with the announce cap holding announces back: the harness runs
+  its interfaces fast, so the cap never queues anything; on slow interfaces
+  both windows are probably much longer.
 - The destination's clock going back (devices without a real-time clock,
   NTP steps): its new announces are older than what the network holds.

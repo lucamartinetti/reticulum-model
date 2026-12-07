@@ -7,3 +7,5 @@ states/
 *_TTrace_*.tla
 *_TTrace_*.bin
 /runs/
+/.venv/
+__pycache__/
