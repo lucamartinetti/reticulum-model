@@ -1,0 +1,9 @@
+# fetched by scripts/fetch-tools.sh and scripts/fetch-ref.sh
+/tools/
+/ref/
+# TLC output
+states/
+*.out
+*_TTrace_*.tla
+*_TTrace_*.bin
+/runs/
