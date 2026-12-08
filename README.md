@@ -31,7 +31,9 @@ scripts/mutants.sh           # the mutation tests (COVERAGE.md)
 `check.sh` writes TLC's output to `runs/<check>.out` and any counterexample, one
 line per step, to `runs/<check>.trace.txt` (made by `scripts/trace.py` from
 TLC's JSON trace). `CHECK_TIMEOUT=<seconds>` stops a check that runs too
-long; `TLC_WORKERS` sets TLC's threads.
+long: a check meant to pass is then reported as `bounded`, with the states
+TLC got through. `TLC_WORKERS` sets TLC's threads. The whole suite takes
+about seven hours on 12 cores with a 25-minute limit per check.
 
 ## Layout
 
@@ -82,7 +84,8 @@ What differs from a normal start, all in `harness/node.py`: `time.time()`
 inside RNS reads a clock the harness can move; the job loop runs on demand
 instead of every 250 ms, and so does the announce cap's queue (`release`);
 inbound packets are handled at once (`Transport.USE_INBOUND_QUEUE = False`,
-a switch the reference has); ingress control is off. Interfaces run at
+a switch the reference has); ingress control is off, except where a
+scenario puts an interface into an announce burst (F8). Interfaces run at
 10 Mbit/s, or at 1000 bit/s where a run makes a medium slow, so that the
 announce cap queues rebroadcasts. Interface modes and the announce rate
 limit are set as in a config file. The routing code is the reference's,
@@ -178,10 +181,10 @@ the model can miss behaviours that need one of these:
 - more than one destination: the announce cap and the rate limit are only
   exercised by one destination's announces.
 
-Modelled, but not yet checked against the real code: ingress control,
-inbound priority and the link-proof hop rewrite (the harness turns ingress
-control off and handles packets as they come), and the destination's clock
-going back. See [COVERAGE.md](COVERAGE.md).
+Modelled, but not checked against the real code by the random runs:
+inbound priority, the link-proof hop rewrite, the destination's clock going
+back, and ingress control (only F8's replay turns it on). See
+[COVERAGE.md](COVERAGE.md).
 
 ## Licence
 

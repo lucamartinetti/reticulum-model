@@ -310,8 +310,25 @@ def main(conn, spec):
             RNS.Identity.flush_known_destinations()
         T.save_path_table()
 
+    def burst(medium):
+        """Ingress control on, and the interface in a burst, as if a flood of
+        announces for other new destinations had just come in on it
+        (Interface.should_ingress_limit). Announces for unknown destinations
+        are held from now on; held ones are released, one every 5 s, once
+        the burst penalty (15 s) is over."""
+        iface = ifaces[medium]
+        now = shim.time()
+        iface.ingress_control = True
+        iface.ic_burst_active = True
+        iface.ic_burst_activated = now
+        iface.ic_burst_sustained = now
+        iface.ic_held_release = now + iface.ic_burst_penalty
+        iface.ia_freq_deque.extend([now - 120, now - 110])
+
     handlers = {
         "deliver": lambda medium, raw: ifaces[medium].receive(raw),
+        "burst": burst,
+        "held": lambda medium: len(ifaces[medium].held_announces),
         "tick": tick,
         "align": align,
         "now": lambda: shim.time(),

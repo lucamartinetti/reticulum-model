@@ -17,8 +17,16 @@ DIAMOND = {"m1": {"d", "a"}, "m2": {"d", "b"}, "m3": {"a", "c"}, "m4": {"b", "c"
 DIAMOND_TRANSPORT = {"a", "b"}
 
 
+RING = {"p1": {"d", "a"}, "ab": {"a", "b"}, "bc": {"b", "c"}, "ca": {"c", "a"}}
+RING_TRANSPORT = {"a", "b", "c"}
+
+
 def diamond(log):
     return Net(DIAMOND, DIAMOND_TRANSPORT, "d", log=log)
+
+
+def ring(log):
+    return Net(RING, RING_TRANSPORT, "d", log=log)
 
 
 def line(log):
@@ -300,6 +308,75 @@ def f7_leaf_answers(log, control=False):
         net.close()
 
 
+def f8_ingress_held(log, control=False):
+    """F8: an announce held by ingress control is dropped once a path response arrives: it stops there."""
+    net = line(log)
+    try:
+        net.call("a", "burst", "m1")
+        net.step("a's interface to d is in an ingress burst (announces for new destinations are held)")
+        ann = net.announce()
+        net.deliver("d", "m1", "a")
+        net.step(f"a holds the announce: held={net.call('a', 'held', 'm1')}, a has a path: {net.route('a') is not None}")
+        net.call("d", "tick", 1.0)
+        if not control:
+            net.request_path("a")
+            net.deliver_all("a", "m1", "d")
+            net.deliver_all("d", "m1", "a")
+            net.step(f"a took the path response: a has a path: {net.route('a') is not None}")
+            net.deliver_all("a", "m2", "b")
+        for _ in range(6):
+            net.tick("a", 10.0)
+            net.deliver_all("a", "m2", "b")
+            net.deliver_all("a", "m1", "d")
+            net.tick("b", 6.0)
+            net.deliver_all("b", "m3", "c")
+            net.deliver_all("b", "m2", "a")
+        held = net.call("a", "held", "m1")
+        net.show_routes()
+        b_knows, c_knows = net.route("b") is not None, net.route("c") is not None
+        if control:
+            return (has_blob(net, "b", ann) and c_knows,
+                    f"control: the held announce was released and passed on: b has it: {has_blob(net, 'b', ann)}; "
+                    f"c has a path: {c_knows}")
+        return (net.route("a") is not None and held == 0 and not b_knows and not c_knows,
+                f"a dropped the held announce (held now {held}) because its path response is newer; "
+                f"b has a path: {b_knows}, c has a path: {c_knows}")
+    finally:
+        net.close()
+
+
+def f9_second_request(log, control=False):
+    """F9: a second path request overwrites the held announce: it is never passed on."""
+    net = ring(log)
+    try:
+        ann = net.announce()
+        net.deliver("d", "p1", "a")
+        st = net.state("a")["announce_table"]
+        net.step(f"a waits to pass it on: announce table hops={st['hops']} retries={st['retries']}")
+        net.request_path("c")
+        if not control:
+            net.request_path("c")
+        net.deliver_all("c", "ca", "a")
+        st = net.state("a")
+        net.step(f"a answers c and holds an entry: held={'nothing' if not st['held'] else ('the first answer' if st['held']['path_response'] else 'the broadcast')}")
+        net.deliver_all("c", "bc", "b")
+        a_sent = []
+        for dt in (1, 1, 6, 6):
+            a_sent += net.tick("a", dt)
+            net.deliver_all("a", "ca", "c")
+            net.deliver_all("a", "ab", "b")
+            net.deliver_all("a", "p1", "d")
+        net.show_routes()
+        bcast = any(p.is_announce and p.blob == ann.blob and not p.is_path_response for _, p in a_sent)
+        b_knows = net.route("b") is not None
+        if control:
+            return bcast and b_knows, f"control: a passed the announce on: {bcast}; b has a path: {b_knows}"
+        return (not bcast and not b_knows,
+                f"a answered c twice and never passed the announce on; b has a path: {b_knows}")
+    finally:
+        net.close()
+
+
 SCENARIOS = {
     "F1": f1_same_second,
     "F1-control": lambda log: f1_same_second(log, control=True),
@@ -314,4 +391,8 @@ SCENARIOS = {
     "F6-control": lambda log: f6_overheard(log, control=True),
     "F7": f7_leaf_answers,
     "F7-control": lambda log: f7_leaf_answers(log, control=True),
+    "F8": f8_ingress_held,
+    "F8-control": lambda log: f8_ingress_held(log, control=True),
+    "F9": f9_second_request,
+    "F9-control": lambda log: f9_second_request(log, control=True),
 }

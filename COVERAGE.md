@@ -80,8 +80,26 @@ not bugs in the code, and each is fixed.
 
 ### The model
 
-Being regenerated against the final model: `scripts/trace-coverage.py`
-after all 168 runs are checked again (`harness.conformance --recheck`).
+`scripts/trace-coverage.py` adds up TLC's coverage report over the 168
+trace checks: an expression counts as reached when TLC evaluated it in a
+state the real code was in. Of the 901 expressions in the parts of the model
+the trace checks use, 897 were reached. The 4 that never were are the
+ingress hold in `HandleAnn`: the random runs keep ingress control off (F8's
+replay turns it on, but is not a trace check).
+
+Parts of the model no random run can reach, because the harness has no step
+for them, so they are checked by TLC only:
+
+- `ClockBack`: the destination's clock going back;
+- `IngressRelease`: releasing an announce held by ingress control;
+- `Rebalance`: a link proof rewriting a path's hop count;
+- `CapStale`: a stale announce leaving the cap queue;
+- the inbound queue's priority (`AnnIndex` with `"priority"`): the harness
+  handles every packet as it arrives.
+
+TLC's measure is coarse: a reached expression is a part of the model the
+code was in when TLC tried it, not proof that every outcome of it was seen.
+The state comparison after every step is what pins the model to the code.
 
 ### The code
 
@@ -138,9 +156,89 @@ the check's `EXPECT:` line. Each check is a network, a budget of faults and
 a set of invariants; TLC explores every ordering of events within the
 budget.
 
-The full suite is running. So far every check that has finished gives its
-expected result: each finding's check (F1 to F7), the Line and Diamond
-baselines with and without the fixes, and the F4 and F7 fixes.
+With distinct seconds and no clock going back, the destination's clock
+only orders its emissions (each one moves it on), and the model only
+compares emission times. So every check runs with a clock bound of 1
+(`one_second` in `scripts/gen-checks.py`), except the checks whose
+counterexamples are printed in FINDINGS.md, which keep the settings the
+traces were taken with.
+
+Results of the last full run, at most 25 minutes per check on 5 to 7
+cores:
+
+- **54 checks**: 25 pass in full, 15 find the violation they expect, and
+  14 are bounded. The 15: each finding (F1 to F9); F3 again on the boundary
+  network; F2 again in `Line.repair`, where the request comes from a failed
+  link's rediscovery; F5 in `Ring.restore`; and F6 and F9 with the fixes on,
+  since neither has a fix yet.
+- **Bounded** means a check meant to pass ran out of time without a
+  violation: TLC got through the states in the States column (states
+  generated, counting repeats), not all of them. These are the LoRa checks
+  with gateway or boundary interfaces, a loss or inbound priority, and the
+  Ring checks with a loss or another fault, 120 to 320 million states each.
+- Beyond F1 to F9 the checks showed two things, both now in FINDINGS.md:
+  F3 also happens on the boundary network (`Lora.boundary`), and a path
+  dropped by hand loops like F5 (it was first found by a rate-limit check
+  that allowed an expiry; that check no longer does).
+- `Ring.restore` stops at F5, a crash before anything was saved: it does
+  not show whether restoring a saved table can loop on its own.
+
+| Check | What | Expected | Result | States | Time |
+|---|---|---|---|---|---|
+| `Diamond.baseline` | two equal ways to the leaf: no loops, every node learns the newest announce. | pass | passes | 97,252 | 4 s |
+| `Diamond.baseline.fixed` | two equal ways to the leaf: no loops, every node learns the newest announce. With all proposed fixes. | pass | passes | 97,252 | 1 s |
+| `Diamond.batched` | F7: path requests batched at a leaf: the leaf answers them itself. | `NextHopForwards` | `NextHopForwards` violated | 76,732 | 2 s |
+| `Diamond.batched.fixed` | F7: path requests batched at a leaf: the leaf answers them itself. With all proposed fixes. | pass | passes | 30.0M | 145 s |
+| `Diamond.gateway` | F7: both ways to the leaf in gateway mode. | `NextHopForwards` | `NextHopForwards` violated | 112,583 | 3 s |
+| `Diamond.gateway.fixed` | F7: both ways to the leaf in gateway mode. With all proposed fixes. | pass | passes | 125.3M | 648 s |
+| `Line.baseline` | nothing lost or expired, no path requests, distinct seconds: no loops, and every node learns the newest announce. | pass | passes | 1.5M | 15 s |
+| `Line.baseline.fixed` | nothing lost or expired, no path requests, distinct seconds: no loops, and every node learns the newest announce. With all proposed fixes. | pass | passes | 994,171 | 10 s |
+| `Line.foreign-cancel` | F4: an older announce cancels the retry of a newer one. | `NoForeignCancel` | `NoForeignCancel` violated | 5,097 | 1 s |
+| `Line.foreign-cancel.fixed` | F4: an older announce cancels the retry of a newer one. With all proposed fixes. | pass | passes | 393,780 | 4 s |
+| `Line.held` | F2: a path request answered while the announce waits to be passed on. | `ConvergedWhenQuiet` | `ConvergedWhenQuiet` violated | 2.3M | 12 s |
+| `Line.held.fixed` | F2: a path request answered while the announce waits to be passed on. With all proposed fixes. | pass | passes | 39.1M | 158 s |
+| `Line.ingress` | F8: a held announce is dropped once a path response arrives. | `ConvergedWhenQuiet` | `ConvergedWhenQuiet` violated | 15,440 | 1 s |
+| `Line.ratelimit` | the announce rate limit blocks the destination for a while. | pass | passes | 2.3M | 20 s |
+| `Line.ratelimit.fixed` | the announce rate limit blocks the destination for a while. With all proposed fixes. | pass | passes | 1.6M | 14 s |
+| `Line.repair` | one fault of each kind, then the next announce (F2, the request being a failed link's rediscovery). | `RepairedByNextAnnounce` | `RepairedByNextAnnounce` violated | 24.6M | 74 s |
+| `Line.restart` | F5 (by design): a restarted node takes back its own announce from downstream. | `NoLoop` | `NoLoop` violated | 3,472 | 1 s |
+| `Line.same-second` | F1: a path response and a broadcast in the same second. | `ConvergedWhenQuiet` | `ConvergedWhenQuiet` violated | 6,952 | 1 s |
+| `Line.same-second.fixed` | F1: a path response and a broadcast in the same second. With all proposed fixes. | pass | passes | 15.0M | 61 s |
+| `Line.unresponsive` | F3: a path marked unresponsive takes back its own announce from downstream. | `NoLoop` | `NoLoop` violated | 10,805 | 2 s |
+| `Line.unresponsive.fixed` | F3: a path marked unresponsive takes back its own announce from downstream. With all proposed fixes. | pass | passes | 5.0M | 28 s |
+| `Lora.ap` | a's LoRa interface in access-point mode: no broadcast announces on it. | pass | passes | 15.3M | 84 s |
+| `Lora.ap.fixed` | a's LoRa interface in access-point mode: no broadcast announces on it. With all proposed fixes. | pass | passes | 15.3M | 86 s |
+| `Lora.boundary` | a's link to d in boundary mode (F3 when the failed link came in on L). | `NoLoop` | `NoLoop` violated | 42,414 | 2 s |
+| `Lora.boundary.fixed` | a's link to d in boundary mode (F3 when the failed link came in on L). With all proposed fixes. | pass | no violation (bounded) | 122.6M | 1800 s |
+| `Lora.capqueue` | the announce cap queues rebroadcasts on the LoRa channel. | pass | passes | 235.7M | 1371 s |
+| `Lora.capqueue-gateway` | the announce cap on a gateway interface that searches. | pass | no violation (bounded) | 200.8M | 1500 s |
+| `Lora.capqueue-gateway.fixed` | the announce cap on a gateway interface that searches. With all proposed fixes. | pass | no violation (bounded) | 196.4M | 1500 s |
+| `Lora.capqueue.fixed` | the announce cap queues rebroadcasts on the LoRa channel. With all proposed fixes. | pass | passes | 102.5M | 588 s |
+| `Lora.gateway` | a's LoRa interface in gateway mode: it searches for paths it lacks. | pass | passes | 134.6M | 1024 s |
+| `Lora.gateway.fixed` | a's LoRa interface in gateway mode: it searches for paths it lacks. With all proposed fixes. | pass | passes | 155.2M | 1294 s |
+| `Lora.lossy` | loops on the shared channel with nothing restarted, expired or marked: one loss, one path request. | pass | no violation (bounded) | 259.8M | 1501 s |
+| `Lora.overheard` | F6: on a shared channel the responder's own next hop overhears a path response. | `NoLoopFromPathResponse` | `NoLoopFromPathResponse` violated | 173,184 | 2 s |
+| `Lora.overheard.fixed` | F6: on a shared channel the responder's own next hop overhears a path response. With all proposed fixes. | `NoLoopFromPathResponse` | `NoLoopFromPathResponse` violated | 66,435 | 2 s |
+| `Lora.priority` | announces overtake path requests in the inbound queue. | pass | no violation (bounded) | 322.0M | 1500 s |
+| `Lora.roaming` | c's LoRa interface in roaming mode. | pass | passes | 9.5M | 87 s |
+| `Lora.roaming.fixed` | c's LoRa interface in roaming mode. With all proposed fixes. | pass | passes | 10.4M | 48 s |
+| `Ring.baseline` | two ways round, nothing lost: no loops, every node learns the newest announce. | pass | passes | 113.5M | 686 s |
+| `Ring.baseline.fixed` | two ways round, nothing lost: no loops, every node learns the newest announce. With all proposed fixes. | pass | passes | 48.8M | 300 s |
+| `Ring.lossy` | two ways round, one loss and one path request. | pass | no violation (bounded) | 210.2M | 1500 s |
+| `Ring.lossy.fixed` | two ways round, one loss and one path request. With all proposed fixes. | pass | no violation (bounded) | 161.9M | 1500 s |
+| `Ring.rebalance` | link proofs rewrite hop counts. | pass | passes | 2.3M | 19 s |
+| `Ring.rebalance.fixed` | link proofs rewrite hop counts. With all proposed fixes. | pass | passes | 2.3M | 20 s |
+| `Ring.repair-expire` | an expiry, then the next announce. | pass | no violation (bounded) | 239.7M | 1501 s |
+| `Ring.repair-expire.fixed` | an expiry, then the next announce. With all proposed fixes. | pass | no violation (bounded) | 207.8M | 1500 s |
+| `Ring.repair-loss` | a loss, then the next announce. | pass | no violation (bounded) | 236.2M | 1500 s |
+| `Ring.repair-loss.fixed` | a loss, then the next announce. With all proposed fixes. | pass | passes | 304.6M | 1263 s |
+| `Ring.repair-restart` | a crash, then the next announce. | pass | no violation (bounded) | 230.9M | 1501 s |
+| `Ring.repair-restart.fixed` | a crash, then the next announce. With all proposed fixes. | pass | no violation (bounded) | 261.6M | 1501 s |
+| `Ring.repair-unresp` | a failed link, then the next announce. | pass | no violation (bounded) | 285.4M | 1500 s |
+| `Ring.repair-unresp.fixed` | a failed link, then the next announce. With all proposed fixes. | pass | no violation (bounded) | 277.0M | 1501 s |
+| `Ring.requests` | F9: a second path request overwrites the held announce. | `ConvergedWhenQuiet` | `ConvergedWhenQuiet` violated | 1.7M | 20 s |
+| `Ring.requests.fixed` | F9: a second path request overwrites the held announce. With all proposed fixes. | `ConvergedWhenQuiet` | `ConvergedWhenQuiet` violated | 1.4M | 20 s |
+| `Ring.restore` | crashed transport nodes reload their saved path table (F5 when nothing was saved). | `NoLoop` | `NoLoop` violated | 3,046 | 1 s |
 
 ## Mutation tests
 
@@ -149,7 +247,7 @@ constant. A mutant is *killed* when some check fails with it; a survivor
 means either the bug cannot matter in these networks, or the properties are
 blind to it.
 
-Running. The nine mutants: `no-hop-increment` (hops not counted),
+The nine mutants: `no-hop-increment` (hops not counted),
 `accept-older` (an older announce replaces a path), `no-requestor-check`
 (a path request answered even when the asker is the responder's next hop),
 `rebroadcast-pr` (path responses passed on), `drop-held` (the held announce
@@ -157,6 +255,43 @@ forgotten after a path response), `seen-is-new` (every copy of an announce
 treated as new), `wrong-next-hop` (the next hop set to the destination),
 `more-retries` (one retry more) and `no-tag-dedup` (path request tags not
 remembered).
+
+Each column is a small check that passes on the reference model (`none`);
+an entry in bold names the invariant that caught the mutant. At most 20
+minutes per run; "bounded" is a survivor that ran out of time.
+
+| Mutant | `Diamond.m-baseline` | `Diamond.m-gateway-pr` | `Line.m-baseline` | `Line.m-held` | `Line.m-restart-pr` | `Line.m-unresp` | `Lora.m-gateway` |
+|---|---|---|---|---|---|---|---|
+| `none` | passes | passes | passes | passes | passes | passes | passes |
+| `no-hop-increment` | **HopsAtLeastDistance** | **HopsAtLeastDistance** | **HopsAtLeastDistance** | **HopsAtLeastDistance** | **HopsAtLeastDistance** | **HopsAtLeastDistance** | **HopsAtLeastDistance** |
+| `wrong-next-hop` | **NextHopAdjacent** | **NextHopAdjacent** | **NextHopAdjacent** | **NextHopAdjacent** | **NextHopAdjacent** | **NextHopAdjacent** | **NextHopAdjacent** |
+| `more-retries` | **NoStorm** | **NoStorm** | **NoStorm** | **NoStorm** | **NoStorm** | **NoStorm** | survived (bounded) |
+| `accept-older` | survived | survived | survived | **ConvergedWhenQuiet** | survived | survived | survived |
+| `drop-held` | survived | survived | survived | **ConvergedWhenQuiet** | survived | survived | survived |
+| `rebroadcast-pr` | survived | survived | survived | **NoLoop** | **NoLoopFromPathResponse** | **NoLoop** | survived (bounded) |
+| `no-requestor-check` | survived | survived | survived | survived | **NoLoopFromPathResponse** | survived | survived (bounded) |
+| `seen-is-new` | survived | survived | survived | survived | survived | survived | survived (bounded) |
+| `no-tag-dedup` | survived | survived | survived | survived | survived | survived | survived (bounded) |
+
+- **Caught wherever it can happen:** `no-hop-increment`
+  (`HopsAtLeastDistance`), `wrong-next-hop` (`NextHopAdjacent`),
+  `more-retries` (`NoStorm`, wherever the transmission counter is on).
+- **Caught where the network reaches the changed code:** `accept-older` and
+  `drop-held` need a path request while the announce waits (`m-held`);
+  `rebroadcast-pr` needs a path response; `no-requestor-check` needs a node
+  that asks its own next hop, after a restart (`m-restart-pr`): the check
+  exists to prevent exactly that loop.
+- **Never caught:**
+  - `seen-is-new` is equivalent wherever it changes the model. A copy of
+    an announce the path already has is never newer than the path, so it
+    is rejected anyway. The one branch where it matters, an expired path
+    not yet culled, loops in the reference too, one step later (F5).
+  - `no-tag-dedup`: no property bounds path request traffic. Here only the
+    destination gets the same request twice, and its extra answer is a new
+    announce, which `NoStorm` counts as legitimate. A blind spot of the
+    properties.
+- Ring has no mutation suite: with two ways round, every survivor ran out of
+  time, and the same mutants are tested on the networks above.
 
 ## Limits
 
@@ -168,10 +303,17 @@ remembered).
   any later step, so the model allows orderings the code never takes (and
   finds no less because of that). Findings are replayed on the real code to
   rule out orderings that need impossible timings.
-- **Not checked against the code:** ingress control, the inbound queue's
-  priority, the link-proof hop rewrite, the destination's clock going back,
-  and a queued announce going stale. The harness turns ingress control off
-  and handles packets as they arrive, and it sets no clock back.
+- **Bounded checks.** 14 checks ran out of time without a violation; a bug
+  needing an ordering they did not reach would be missed there.
+- **Not checked against the code:** the inbound queue's priority, the
+  link-proof hop rewrite, the destination's clock going back, and a queued
+  announce going stale; ingress control only through F8's replay. The random
+  runs keep ingress control off, handle packets as they arrive, and set no
+  clock back.
+- **Restore.** A loop caused by restoring a saved table alone is not checked
+  (`Ring.restore` finds F5 first).
+- **Traffic.** No property bounds path request traffic (`no-tag-dedup`
+  above).
 - **What the harness changes:** threads run to completion when the harness
   ticks a node, the inbound queue is off, and interfaces are fake. The
   routing code itself is the reference's.

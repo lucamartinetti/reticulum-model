@@ -57,6 +57,12 @@ def main():
             for n in a[var]:
                 if a[var][n] != b[var][n]:
                     notes.append(f"{var}[{n}]: {fmt(a[var][n])}")
+        for var, what in (("ingq", "held by ingress control"), ("capq", "in the cap queue")):
+            for n in a.get(var, {}):
+                for m in a[var][n]:
+                    x, y = b[var][n][m], a[var][n][m]
+                    if x != y:
+                        notes.append(f"{n} on {m}, {what}: " + ("-" if none(y) else ann(y)))
         for var in ("clock", "prPending", "foreignCancel"):
             if a[var] != b[var]:
                 notes.append(f"{var} = {a[var]}")

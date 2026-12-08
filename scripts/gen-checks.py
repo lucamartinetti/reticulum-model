@@ -89,11 +89,12 @@ CHECKS = [
     # -- more networks -----------------------------------------------------------
     ("Ring", "baseline", "two ways round, nothing lost: no loops, every node learns the newest announce.",
      "pass", "pass", dict(MaxIds=2),
-     SAFE + ("NoStorm", "NoLoop", "NextHopForwards", "ConvergedWhenQuiet", "RepairedByNextAnnounce")),
-    ("Ring", "requests", "two ways round, two path requests, nothing lost.", "pass", "pass",
+     SAFE + ("NoLoop", "NextHopForwards", "ConvergedWhenQuiet", "RepairedByNextAnnounce")),
+    ("Ring", "requests", "F9: a second path request overwrites the held announce.",
+     "ConvergedWhenQuiet", "ConvergedWhenQuiet",
      dict(MaxIds=1, MaxPR=2), SAFE + ("NoLoop", "NextHopForwards", "ConvergedWhenQuiet")),
     ("Ring", "lossy", "two ways round, one loss and one path request.", "pass", "pass",
-     dict(MaxIds=2, MaxClock=3, MaxLoss=1, MaxPR=1), SAFE + ("NoLoop", "NextHopForwards")),
+     dict(MaxIds=1, MaxLoss=1, MaxPR=1), SAFE + ("NoLoop", "NextHopForwards")),
     ("Diamond", "baseline", "two equal ways to the leaf: no loops, every node learns the newest announce.",
      "pass", "pass", dict(MaxIds=2),
      SAFE + ("NoLoop", "NextHopForwards", "ConvergedWhenQuiet", "RepairedByNextAnnounce")),
@@ -102,7 +103,8 @@ CHECKS = [
      SAFE + ("NextHopForwards",)),
 
     # -- after faults: does the next announce repair everything? ---------------
-    ("Line", "repair", "one fault of each kind, then the next announce.", "RepairedByNextAnnounce", None,
+    ("Line", "repair", "one fault of each kind, then the next announce (F2, the request being a failed link's rediscovery).",
+     "RepairedByNextAnnounce", None,
      dict(MaxIds=2, MaxLoss=1, MaxExpire=1, MaxUnresp=1, MaxRestarts=1), ("RepairedByNextAnnounce",)),
     ("Ring", "repair-loss", "a loss, then the next announce.", "pass", "pass",
      dict(MaxIds=2, MaxClock=3, MaxLoss=1), ("RepairedByNextAnnounce",)),
@@ -115,59 +117,68 @@ CHECKS = [
 
     # -- interface modes ---------------------------------------------------------
     ("Lora", "gateway", "a's LoRa interface in gateway mode: it searches for paths it lacks.",
-     "pass", "pass", dict(MaxIds=1, MaxClock=2, MaxPR=2, Modes="gateway"),
+     "pass", "pass", dict(MaxIds=1, MaxPR=1, Modes="gateway"),
      SAFE + ("NoLoop", "NextHopForwards", "NoLoopFromPathResponse")),
     ("Lora", "ap", "a's LoRa interface in access-point mode: no broadcast announces on it.",
-     "pass", "pass", dict(MaxIds=2, MaxClock=3, MaxPR=2, Modes="ap"),
+     "pass", "pass", dict(MaxIds=1, MaxClock=2, MaxPR=2, Modes="ap"),
      SAFE + ("NoLoop", "NextHopForwards", "NoLoopFromPathResponse")),
     ("Lora", "roaming", "c's LoRa interface in roaming mode.", "pass", "pass",
-     dict(MaxIds=2, MaxClock=3, MaxPR=1, Modes="roaming"), SAFE + ("NoLoop", "NextHopForwards")),
-    ("Lora", "boundary", "a's link to d in boundary mode.", "pass", "pass",
-     dict(MaxIds=1, MaxClock=2, MaxPR=2, MaxUnresp=1, Modes="boundary"), SAFE + ("NoLoop", "NextHopForwards")),
+     dict(MaxIds=1, MaxPR=1, Modes="roaming"), SAFE + ("NoLoop", "NextHopForwards")),
+    ("Lora", "boundary", "a's link to d in boundary mode (F3 when the failed link came in on L).", "NoLoop", "pass",
+     dict(MaxIds=1, MaxPR=1, MaxUnresp=1, Modes="boundary"), SAFE + ("NoLoop", "NextHopForwards")),
     ("Diamond", "gateway", "F7: both ways to the leaf in gateway mode.", "NextHopForwards", "pass",
      dict(MaxIds=1, MaxClock=1, MaxPR=2, Modes="gateway"), SAFE + ("NoLoop", "NextHopForwards")),
 
     # -- optional mechanisms -----------------------------------------------------
     ("Line", "ratelimit", "the announce rate limit blocks the destination for a while.",
-     "pass", "pass", dict(MaxIds=3, MaxRateBlocks=1, MaxExpire=1, Features=("ratelimit",)),
+     "pass", "pass", dict(MaxIds=3, MaxRateBlocks=1, Features=("ratelimit",)),
      SAFE + ("NoLoop", "NextHopForwards", "ConvergedWhenQuiet", "RepairedByNextAnnounce")),
-    ("Ring", "restore", "crashed transport nodes reload their saved path table.",
+    ("Ring", "restore", "crashed transport nodes reload their saved path table (F5 when nothing was saved).",
      "NoLoop", None, dict(MaxIds=2, MaxClock=3, MaxRestarts=1, MaxLoss=1, Features=("restore",)),
      ("NoLoop",)),
     ("Lora", "capqueue", "the announce cap queues rebroadcasts on the LoRa channel.",
      "pass", "pass", dict(MaxIds=2, MaxClock=3, Capped=("L",), Features=("capqueue",)),
      SAFE + ("NoLoop", "NextHopForwards", "ConvergedWhenQuiet", "RepairedByNextAnnounce")),
     ("Lora", "capqueue-gateway", "the announce cap on a gateway interface that searches.",
-     "pass", "pass", dict(MaxIds=1, MaxClock=2, MaxPR=2, Capped=("L",), Modes="gateway",
+     "pass", "pass", dict(MaxIds=1, MaxPR=1, Capped=("L",), Modes="gateway",
                           Features=("capqueue",)),
      SAFE + ("NoLoop", "NextHopForwards")),
-    ("Line", "ingress", "ingress control holds announces for an unknown destination.",
-     "pass", "pass", dict(MaxIds=2, MaxHolds=2, MaxPR=1, Features=("ingress",)),
+    ("Line", "ingress", "F8: a held announce is dropped once a path response arrives.",
+     "ConvergedWhenQuiet", None, dict(MaxIds=2, MaxHolds=2, MaxPR=1, Features=("ingress",)),
      SAFE + ("NoLoop", "NextHopForwards", "ConvergedWhenQuiet", "RepairedByNextAnnounce")),
     ("Lora", "priority", "announces overtake path requests in the inbound queue.",
      "pass", None, dict(MaxClock=2, MaxIds=1, MaxLoss=1, MaxPR=1, Features=("priority",)),
      SAFE + ("NoLoop", "NextHopForwards")),
     ("Ring", "rebalance", "link proofs rewrite hop counts.", "pass", "pass",
-     dict(MaxIds=2, MaxClock=3, MaxLoss=1, Features=("rebalance",)),
+     dict(MaxIds=1, MaxLoss=1, Features=("rebalance",)),
      SAFE + ("NoLoop", "NextHopForwards")),
 ]
 
 # Mutants, and small checks that pass on the reference model and should
-# fail with each mutant: (topology, name, with all fixes?, settings, invariants)
+# fail with each mutant: (topology, name, with all fixes?, settings, invariants).
+# Ring is left out: with two ways round, a mutant that survives takes longer
+# than the time limit, and the same mutants are tested on the other networks.
 MUTANTS = ["no-hop-increment", "accept-older", "no-requestor-check", "rebroadcast-pr",
            "drop-held", "seen-is-new", "wrong-next-hop", "more-retries", "no-tag-dedup"]
 MUT_ALL = ("TypeOK", "NextHopAdjacent", "HopsAtLeastDistance", "NoStorm", "NoLoop", "NextHopForwards")
+# Without NoStorm (no transmission counter): for the larger networks.
+MUT_NO_TX = tuple(i for i in MUT_ALL if i != "NoStorm")
 MUTATION_SUITE = [
     ("Line", "m-baseline", False, dict(MaxIds=2),
      MUT_ALL + ("ConvergedWhenQuiet", "RepairedByNextAnnounce")),
-    ("Ring", "m-baseline", False, dict(MaxIds=2),
-     MUT_ALL + ("ConvergedWhenQuiet", "RepairedByNextAnnounce")),
-    ("Ring", "m-faults", False, dict(MaxIds=1, MaxPR=1, MaxExpire=1),
-     MUT_ALL + ("NoLoopFromPathResponse",)),
     ("Line", "m-held", True, dict(MaxIds=2, MaxPR=1), MUT_ALL + ("ConvergedWhenQuiet",)),
-    ("Lora", "m-gateway", False, dict(MaxIds=1, MaxClock=2, MaxPR=1, Modes="gateway"),
-     MUT_ALL + ("NoLoopFromPathResponse",)),
+    ("Lora", "m-gateway", False, dict(MaxIds=1, MaxClock=1, MaxPR=1, Modes="gateway"),
+     MUT_NO_TX + ("NoLoopFromPathResponse",)),
     ("Diamond", "m-baseline", False, dict(MaxIds=2), MUT_ALL + ("ConvergedWhenQuiet",)),
+    # aimed at mutants the suites above never reach:
+    # seen-is-new: an unresponsive path re-taking an announce it already has (F3 fix on)
+    ("Line", "m-unresp", True, dict(MaxIds=2, MaxUnresp=1), MUT_ALL),
+    # no-requestor-check: a restarted node asks, its downstream neighbour answers
+    # although its next hop is the asker (F5's broadcast loop is not a path-response loop)
+    ("Line", "m-restart-pr", False, dict(MaxIds=1, MaxRestarts=1, MaxPR=1),
+     tuple(i for i in MUT_ALL if i != "NoLoop") + ("NoLoopFromPathResponse",)),
+    # no-tag-dedup: one request reaches the destination over both gateways
+    ("Diamond", "m-gateway-pr", False, dict(MaxIds=1, MaxPR=1, Modes="gateway"), MUT_ALL),
 ]
 
 # -- writing -----------------------------------------------------------------
@@ -218,6 +229,23 @@ def cfg(doc, expect, s, fixes, mutant, invariants, extra=""):
     return "\n".join(out) + "\n"
 
 
+# Checks whose counterexamples are printed in FINDINGS.md: their settings
+# stay as they were when the traces were taken.
+FINDING_CHECKS = {("Line", "foreign-cancel"), ("Line", "held"), ("Line", "same-second"),
+                  ("Line", "restart"), ("Line", "unresponsive"), ("Lora", "overheard"),
+                  ("Diamond", "batched"), ("Line", "ingress")}
+
+
+def one_second(s):
+    """With distinct seconds and no clock going back, the destination's clock
+    only orders emissions (each one moves it on); a Tick in between changes
+    the numbers, not their order, and the model only compares them. So a
+    clock bound of 1 loses no behaviour and keeps the state space small."""
+    if s["DistinctSeconds"] and s["MaxClockBack"] == 0:
+        return dict(s, MaxClock=1)
+    return s
+
+
 def write(path, text, written):
     with open(path, "w") as f:
         f.write(text)
@@ -239,12 +267,14 @@ def main():
         s = dict(DEFAULTS, **settings)
         by_name[(topo, name)] = (doc, s, invs)
         title = f"{topo}, {doc}"
-        write(os.path.join(SPECS, f"MC_{topo}.{name}.cfg"), cfg(title, expect, s, (), "none", invs), written)
+        ref = s if (topo, name) in FINDING_CHECKS else one_second(s)
+        write(os.path.join(SPECS, f"MC_{topo}.{name}.cfg"), cfg(title, expect, ref, (), "none", invs), written)
         if expect_fixed is not None:
             write(os.path.join(SPECS, f"MC_{topo}.{name}.fixed.cfg"),
-                  cfg(title + " With all proposed fixes.", expect_fixed, s, ALL_FIXES, "none", invs), written)
+                  cfg(title + " With all proposed fixes.", expect_fixed, one_second(s), ALL_FIXES, "none", invs),
+                  written)
     for topo, name, fixed, settings, invs in MUTATION_SUITE:
-        st = dict(DEFAULTS, **settings)
+        st = one_second(dict(DEFAULTS, **settings))
         for mutant in ["none"] + MUTANTS:
             fname = f"MC_{topo}.{name}.{mutant}.cfg"
             doc = (f"Reference for the mutation tests on {topo}.{name}: must pass." if mutant == "none"

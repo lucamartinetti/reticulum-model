@@ -29,8 +29,10 @@ the code).
 | F7 | Medium | A leaf answers other nodes' path requests and becomes their next hop: black hole | A leaf (no transport) hears two path requests for a destination within 45 s; the requester takes the leaf's answer before a transport node's copy | the destination announces again | `MC_Diamond.batched` | `F7` reproduced, `F7-control` reaches d | `leaf-no-answer`: passes |
 | F6 | Medium | A path response on a shared channel closes a loop through the responder | A node on the channel without a path (crash, expiry, or F3's mark) overhears an answer from a node that routes through it | the destination announces again | `MC_Lora.overheard` | `F6` reproduced, `F6-control` no loop | none yet (still loops with all fixes) |
 | F2 | Medium | An announce stops at a node that asked for a path at the wrong moment | A path request reaching a neighbour while that neighbour waits to pass the announce on | the destination announces again, or nodes behind ask themselves | `MC_Line.held` | `F2` reproduced, `F2-control` passed on | `pass-on-after-pr`: passes |
+| F8 | Medium | An announce held by ingress control is dropped after a path response: it stops there | An announce burst on the interface (over 10 announces a second, 3 on an interface up less than 2 hours), and a local path request for the destination while its announce is held | the destination announces again | `MC_Line.ingress` | `F8` reproduced, `F8-control` passed on | none yet |
 | F1 | Low | An announce stops at the first node | The destination answers a path request and announces in the same second | as F2 | `MC_Line.same-second` | `F1` reproduced, `F1-control` passed on | `pass-on-after-pr`: passes |
 | F4 | Low | An older announce cancels the retry of a newer one | Two announces of a destination in flight, and a lost packet | the destination announces again | `MC_Line.foreign-cancel` | `F4` reproduced, `F4-control` retried | `same-announce`: passes |
+| F9 | Low | A second path request overwrites the held announce: it is never passed on | Two path requests with different tags reach a node within 0.4 s, while it waits to pass the destination's announce on | the destination announces again | `MC_Ring.requests` | `F9` reproduced, `F9-control` passed on | none yet |
 | F5 | Design | A crashed node takes back its own announce: loop | A crash or power loss | the destination announces again | `MC_Line.restart` | `F5` reproduced | n/a |
 
 Severity:
@@ -42,8 +44,8 @@ Severity:
   stays until the destination announces again: a loop, so traffic to it is
   lost, or an announce that stops spreading, so nodes further on keep an old
   path or none.
-- **Low**: needs a lost packet and a coincidence together, or only weakens
-  the recovery from lost packets.
+- **Low**: needs a lost packet and a coincidence together, two coincidences
+  together, or only weakens the recovery from lost packets.
 - **Design**: how Reticulum is meant to work (no route withdrawal), listed so
   the others can be told apart from it.
 
@@ -71,85 +73,6 @@ its announce table entry (`tries` = retries, `heard` = local rebroadcasts
 heard).
 
 ---
-
-## F7. A leaf answers path requests for others: black hole (Medium)
-
-A node without transport (a leaf: a phone, a laptop, a sensor) does not
-forward packets for others (:2375). It still keeps path requests for
-destinations it does not host. The first request with a new tag marks the
-destination as in flight for 45 s (:2240); a leaf never answers from its
-path table (:4025 needs transport), so the mark stays. Every further request
-with another tag in those 45 s is batched: its interface waits in
-`discovery_path_requests` (:2246-2257). When the leaf next accepts an
-announce for the destination, it answers each waiting interface at once with
-a path response that carries its own transport identity (:2812-2836),
-transport or not. A requester that takes the answer routes through the leaf,
-which drops the packets.
-
-The answer is the announce the network already has, one hop longer. A later
-copy of that same announce, even one straight from the destination, is
-already in the requester's path entry, so it cannot replace it (:2621).
-The black hole lasts until the destination announces again.
-
-What it takes on the real code:
-
-- *Two requests.* A leaf hears two path requests for the destination with
-  different tags within 45 s: two nodes looking for the same destination, or
-  one node asking twice (an application retrying, or a transport node's
-  rediscovery after a failed link). On a shared channel every leaf in range
-  hears them, and whether the leaf has a path itself does not matter.
-- *The leaf's answer first.* The requester takes the leaf's answer before it
-  hears the announce from a transport node: its own copy is slower, as in the
-  counterexample (`b`'s direct link to `d` is slower than the way through `a`
-  and `c`), or lost.
-
-Proposed fix (`leaf-no-answer`): keep and answer waiting requests only where
-transport is enabled. With it `MC_Diamond.batched.fixed` passes. (The same
-black hole also shows up with both ways to the leaf in gateway mode,
-`MC_Diamond.gateway`, where transport nodes search for the path themselves.)
-
-<details><summary>Counterexample (MC_Diamond.batched)</summary>
-
-```
- 1. DestAnnounce: d sends announce #1 em=1 hops=0 -> a@m1, b@m2; clock = 2
- 2. RecvAnn: a gets announce #1 em=1 hops=0 on m1; path[a]: via d 1h on m1 [#1@1]; at[a]: rebroadcast #1 hops=1 tries=0 heard=0
- 3. RequestPath: b sends PR#1 from b -> c@m4, d@m2; prPending = {'d': False, 'c': False, 'b': True, 'a': False}
- 4. RecvPR: c gets PR#1 from b on m4
- 5. RequestPath: b sends PR#2 from b -> c@m4, d@m2
- 6. RecvPR: c gets PR#2 from b on m4
- 7. Rebroadcast: a sends announce #1 em=1 hops=1 via a -> c@m3, d@m1; at[a]: rebroadcast #1 hops=1 tries=1 heard=0
- 8. RecvAnn: c gets announce #1 em=1 hops=1 via a on m3; c sends announce #1 em=1 hops=2 via c (path response) -> b@m4; path[c]: via a 2h on m3 [#1@1]
- 9. RecvAnn: b gets announce #1 em=1 hops=2 via c (path response) on m4; path[b]: via c 3h on m4 [#1@1]
-
-final paths: d: -; c: via a 2h on m3 [#1@1]; b: via c 3h on m4 [#1@1]; a: via d 1h on m1 [#1@1]
-```
-</details>
-
-**Real code:** `.venv/bin/python -m harness.repro F7` reproduces it, and
-continues past the counterexample: `d`'s own announce then reaches `b` and is
-rejected, and a data packet from `b` stops at `c`. `F7-control`, with one
-request only, gives `b` its direct path, and the packet reaches `d`.
-
-<details><summary>Real-code run (F7)</summary>
-
-```
-d announces: announce #1 em=1796659012 hops=0
-a receives announce #1 em=1796659012 hops=0 from d on m1
-b asks for a path to d
-c receives path request from b from b on m4
-b asks for a path to d
-c receives path request from b from b on m4
-c waits with requests from ['m4']
-a jobs (+6 s): sends announce #1 em=1796659012 hops=1 via a on m1; sends announce #1 em=1796659012 hops=1 via a on m3
-c receives announce #1 em=1796659012 hops=1 via a from a on m3
-b receives announce #1 em=1796659012 hops=2 via c (path response) from c on m4
-b receives announce #1 em=1796659012 hops=0 from d on m2
-paths now: a: via d (1 hops); b: via c (3 hops); c: via a (2 hops)
-c receives data for d via c hops=0 from b on m4
-a packet for d from b goes b -> c
-F7: REPRODUCED (14.1 s): b's path is via c, which does not forward: data goes b -> c and stops; d's own announce #1 was rejected as already seen
-```
-</details>
 
 ## F3. A path marked unresponsive takes back its own announce: loop (Medium)
 
@@ -233,6 +156,85 @@ b receives data for d via b hops=1 from a on m2
 a receives data for d via a hops=2 from b on m2
 a packet for d from b goes b -> a -> b -> a and is dropped
 F3: REPRODUCED (19.4 s): loop a -> b -> a; probe went b -> a -> b -> a
+```
+</details>
+
+## F7. A leaf answers path requests for others: black hole (Medium)
+
+A node without transport (a leaf: a phone, a laptop, a sensor) does not
+forward packets for others (:2375). It still keeps path requests for
+destinations it does not host. The first request with a new tag marks the
+destination as in flight for 45 s (:2240); a leaf never answers from its
+path table (:4025 needs transport), so the mark stays. Every further request
+with another tag in those 45 s is batched: its interface waits in
+`discovery_path_requests` (:2246-2257). When the leaf next accepts an
+announce for the destination, it answers each waiting interface at once with
+a path response that carries its own transport identity (:2812-2836),
+transport or not. A requester that takes the answer routes through the leaf,
+which drops the packets.
+
+The answer is the announce the network already has, one hop longer. A later
+copy of that same announce, even one straight from the destination, is
+already in the requester's path entry, so it cannot replace it (:2621).
+The black hole lasts until the destination announces again.
+
+What it takes on the real code:
+
+- *Two requests.* A leaf hears two path requests for the destination with
+  different tags within 45 s: two nodes looking for the same destination, or
+  one node asking twice (an application retrying, or a transport node's
+  rediscovery after a failed link). On a shared channel every leaf in range
+  hears them, and whether the leaf has a path itself does not matter.
+- *The leaf's answer first.* The requester takes the leaf's answer before it
+  hears the announce from a transport node: its own copy is slower, as in the
+  counterexample (`b`'s direct link to `d` is slower than the way through `a`
+  and `c`), or lost.
+
+Proposed fix (`leaf-no-answer`): keep and answer waiting requests only where
+transport is enabled. With it `MC_Diamond.batched.fixed` passes. (The same
+black hole also shows up with both ways to the leaf in gateway mode,
+`MC_Diamond.gateway`, where transport nodes search for the path themselves.)
+
+<details><summary>Counterexample (MC_Diamond.batched)</summary>
+
+```
+ 1. DestAnnounce: d sends announce #1 em=1 hops=0 -> a@m1, b@m2; clock = 2
+ 2. RecvAnn: a gets announce #1 em=1 hops=0 on m1; path[a]: via d 1h on m1 [#1@1]; at[a]: rebroadcast #1 hops=1 tries=0 heard=0
+ 3. RequestPath: b sends PR#1 from b -> c@m4, d@m2; prPending = {'d': False, 'c': False, 'b': True, 'a': False}
+ 4. RecvPR: c gets PR#1 from b on m4
+ 5. RequestPath: b sends PR#2 from b -> c@m4, d@m2
+ 6. RecvPR: c gets PR#2 from b on m4
+ 7. Rebroadcast: a sends announce #1 em=1 hops=1 via a -> c@m3, d@m1; at[a]: rebroadcast #1 hops=1 tries=1 heard=0
+ 8. RecvAnn: c gets announce #1 em=1 hops=1 via a on m3; c sends announce #1 em=1 hops=2 via c (path response) -> b@m4; path[c]: via a 2h on m3 [#1@1]
+ 9. RecvAnn: b gets announce #1 em=1 hops=2 via c (path response) on m4; path[b]: via c 3h on m4 [#1@1]
+
+final paths: d: -; c: via a 2h on m3 [#1@1]; b: via c 3h on m4 [#1@1]; a: via d 1h on m1 [#1@1]
+```
+</details>
+
+**Real code:** `.venv/bin/python -m harness.repro F7` reproduces it, and
+continues past the counterexample: `d`'s own announce then reaches `b` and is
+rejected, and a data packet from `b` stops at `c`. `F7-control`, with one
+request only, gives `b` its direct path, and the packet reaches `d`.
+
+<details><summary>Real-code run (F7)</summary>
+
+```
+d announces: announce #1 em=1796659012 hops=0
+a receives announce #1 em=1796659012 hops=0 from d on m1
+b asks for a path to d
+c receives path request from b from b on m4
+b asks for a path to d
+c receives path request from b from b on m4
+c waits with requests from ['m4']
+a jobs (+6 s): sends announce #1 em=1796659012 hops=1 via a on m1; sends announce #1 em=1796659012 hops=1 via a on m3
+c receives announce #1 em=1796659012 hops=1 via a from a on m3
+b receives announce #1 em=1796659012 hops=2 via c (path response) from c on m4
+b receives announce #1 em=1796659012 hops=0 from d on m2
+paths now: a: via d (1 hops); b: via c (3 hops); c: via a (2 hops)
+c receives data for d via c hops=0 from b on m4
+a packet for d from b goes b -> c
+F7: REPRODUCED (14.1 s): b's path is via c, which does not forward: data goes b -> c and stops; d's own announce #1 was rejected as already seen
 ```
 </details>
 
@@ -355,6 +357,68 @@ F2: REPRODUCED (2.6 s): b got the announce (path response, then the held broadca
 ```
 </details>
 
+## F8. An announce held by ingress control is dropped after a path response: it stops there (Medium)
+
+During an announce burst on an interface (more than 10 announces a second,
+or 3 on an interface that has been up less than 2 hours), a transport node
+holds the announces for destinations it does not know yet (:2155-2166), and
+releases them one at a time once the burst is over (`Interface.py:308-345`).
+If the node itself asks for a path to one of those destinations meanwhile,
+the destination answers with a path response. The path response is not held
+(the destination now has a waiting request, :2158) and, like every path
+response, not passed on. It is newer than the held announce, so when the
+hold ends the held announce can no longer improve the path and is dropped
+(`Interface.py:325-327`). The broadcast stops at this node: nodes further on
+do not hear of the destination until it announces again, or until they ask
+themselves. Nothing is lost on the way.
+
+The window is the whole hold: at least the 15 s burst penalty, longer while
+the burst lasts. As in F2, the node ends up with a path response and drops
+the broadcast; but here the path response carries a newer emission time, so
+F2's fix (`pass-on-after-pr`) does not cover it. No fix proposed yet.
+
+<details><summary>Counterexample (MC_Line.ingress)</summary>
+
+```
+ 1. DestAnnounce: d sends announce #1 em=1 hops=0 -> a@m1; clock = 2
+ 2. RecvAnn: a gets announce #1 em=1 hops=0 on m1; a on m1, held by ingress control: announce #1 em=1 hops=0
+ 3. RequestPath: a sends PR#1 from a -> b@m2, d@m1; prPending = {'d': False, 'c': False, 'b': False, 'a': True}
+ 4. RecvPR: d gets PR#1 from a on m1; d sends announce #2 em=2 hops=0 (path response) -> a@m1; clock = 3
+ 5. RecvAnn: a gets announce #2 em=2 hops=0 (path response) on m1; path[a]: via d 1h on m1 [#2@2]
+ 6. RecvPR: b gets PR#1 from a on m2
+ 7. IngressRelease: a on m1, held by ingress control: -
+
+final paths: d: -; c: -; b: -; a: via d 1h on m1 [#2@2]
+```
+</details>
+
+**Real code:** `.venv/bin/python -m harness.repro F8` reproduces it. The
+harness puts `a`'s interface to `d` into a burst, as if announces for other
+new destinations had just come in (`burst` in `harness/node.py`); there is
+one destination in the harness, so it cannot cause the burst itself.
+`F8-control`, without `a`'s path request, releases the held announce after
+the penalty and passes it on to `b` and `c`.
+
+<details><summary>Real-code run (F8)</summary>
+
+```
+a's interface to d is in an ingress burst (announces for new destinations are held)
+d announces: announce #1 em=1796666112 hops=0
+a receives announce #1 em=1796666112 hops=0 from d on m1
+a holds the announce: held=1, a has a path: False
+a asks for a path to d
+d receives path request from a from a on m1
+a receives announce #2 em=1796666164 hops=0 (path response) from d on m1
+a took the path response: a has a path: True
+b receives path request from a from a on m2
+a jobs (+10 s): sends nothing
+b jobs (+6 s): sends nothing
+(five more rounds of a's and b's jobs, 60 s in all: nothing sent)
+paths now: a: via d (1 hops); b: no path; c: no path
+F8: REPRODUCED (53.1 s): a dropped the held announce (held now 0) because its path response is newer; b has a path: False, c has a path: False
+```
+</details>
+
 ## F1. A path response and an announce in the same second: the announce stops (Low)
 
 `a` asks for a path; `d` answers, then announces in the same second. `a` takes
@@ -457,12 +521,85 @@ F4: REPRODUCED (6.5 s): the older announce ended a's retry of the newer one; wit
 ```
 </details>
 
+## F9. A second path request overwrites the held announce: it is never passed on (Low)
+
+`a` has accepted `d`'s announce and waits to pass it on (0 to 0.5 s). A path
+request from `c` arrives: as in F2, `a` moves the waiting announce aside
+(`held_announces`) and answers `c` after a 0.4 s grace (:4044-4085). A
+second request with another tag arrives within that grace: `a` again moves
+whatever waits in the announce table aside, which is now its first answer,
+overwriting the held broadcast (:4080-4082). After the answers go out, the
+first answer is put back and sent a second time (:1017-1023); the broadcast
+is gone. `a` never passes the announce on: `b` does not hear of `d` until
+`d` announces again, or until `b` asks itself. Nothing is lost on the way.
+
+It needs two path requests within 0.4 s, from one node or two, while the
+node they reach waits to pass the announce on. The effect is F2's, but here
+the announce is never sent at all, so F2's fix does not help:
+`MC_Ring.requests.fixed` fails the same way. A fix would keep a held
+broadcast that is already there. No fix in the model yet.
+
+<details><summary>Counterexample (MC_Ring.requests)</summary>
+
+```
+ 1. RequestPath: c sends PR#1 from c -> a@ca, b@bc; prPending = {'d': False, 'c': True, 'b': False, 'a': False}
+ 2. DestAnnounce: d sends announce #1 em=1 hops=0 -> a@p1; clock = 2
+ 3. RecvAnn: a gets announce #1 em=1 hops=0 on p1; path[a]: via d 1h on p1 [#1@1]; at[a]: rebroadcast #1 hops=1 tries=0 heard=0
+ 4. RecvPR: b gets PR#1 from c on bc
+ 5. RequestPath: c sends PR#2 from c -> a@ca, b@bc
+ 6. RecvPR: b gets PR#2 from c on bc
+ 7. RecvPR: a gets PR#1 from c on ca; at[a]: PR-answer on ca #1 hops=1 tries=1 heard=0; held[a]: rebroadcast #1 hops=1 tries=0 heard=0
+ 8. RecvPR: a gets PR#2 from c on ca; held[a]: PR-answer on ca #1 hops=1 tries=1 heard=0
+ 9. Rebroadcast: a sends announce #1 em=1 hops=1 via a (path response) -> c@ca; held[a]: -
+10. RecvAnn: c gets announce #1 em=1 hops=1 via a (path response) on ca; path[c]: via a 2h on ca [#1@1]
+11. Rebroadcast: a sends announce #1 em=1 hops=1 via a (path response) -> c@ca; at[a]: PR-answer on ca #1 hops=1 tries=2 heard=0
+12. RecvAnn: c gets announce #1 em=1 hops=1 via a (path response) on ca
+13. Complete: at[a]: -
+
+final paths: d: -; c: via a 2h on ca [#1@1]; b: -; a: via d 1h on p1 [#1@1]
+```
+</details>
+
+**Real code:** `.venv/bin/python -m harness.repro F9` reproduces it on the
+ring (`d --p1-- a`, and `a`, `b`, `c` in a triangle). `F9-control`, with one
+request, puts the broadcast back after the answer, and `b` hears it.
+
+<details><summary>Real-code run (F9)</summary>
+
+```
+d announces: announce #1 em=1796689101 hops=0
+a receives announce #1 em=1796689101 hops=0 from d on p1
+a waits to pass it on: announce table hops=1 retries=0
+c asks for a path to d
+c asks for a path to d
+a receives path request from c from c on ca
+a receives path request from c from c on ca
+a answers c and holds an entry: held=the first answer
+b receives path request from c from c on bc
+b receives path request from c from c on bc
+a jobs (+1 s): sends announce #1 em=1796689101 hops=1 via a (path response) on ca
+c receives announce #1 em=1796689101 hops=1 via a (path response) from a on ca
+a jobs (+1 s): sends announce #1 em=1796689101 hops=1 via a (path response) on ca
+c receives announce #1 em=1796689101 hops=1 via a (path response) from a on ca
+paths now: a: via d (1 hops); b: no path; c: via a (2 hops)
+F9: REPRODUCED (17.8 s): a answered c twice and never passed the announce on; b has a path: False
+
+```
+</details>
+
 ## F5. After a crash a node takes back its own announce: loop (Design)
 
 `a` crashes after passing `d`'s announce to `b`, then hears `b`'s copy and,
 with an empty table, accepts it. Reticulum has no route withdrawal; the next
 announce repairs this. A clean shutdown saves the tables, a crash or power
 loss does not.
+
+The same happens when a path is dropped by hand (`rnpath -d`,
+`drop_all_via`): `expire_path` marks it expired and the next cull, within
+seconds, removes it, so a copy of the announce still on its way back is
+accepted. The model finds this whenever a check allows an expiry and checks
+`NoLoop` (`MC_Ring.repair-expire` checks only that the next announce repairs
+it). Paths that time out do so after days, long after the copies are gone.
 
 <details><summary>Counterexample (MC_Line.restart)</summary>
 
@@ -504,9 +641,13 @@ F5: REPRODUCED (11.7 s): loop a -> b -> a; probe went b -> a -> b -> a
 
 ## Still to do
 
-- A fix for F6.
+- A fix for F6, F8 and F9.
 - F3 and F2 with the announce cap holding announces back: the harness runs
   its interfaces fast, so the cap never queues anything; on slow interfaces
   both windows are probably much longer.
 - The destination's clock going back (devices without a real-time clock,
   NTP steps): its new announces are older than what the network holds.
+- Restoring a saved path table on its own: `MC_Ring.restore` finds F5 (a
+  crash before anything was saved) first.
+- The 14 checks that ran out of time (see [COVERAGE.md](COVERAGE.md)): more
+  time, or smaller networks that keep the same mechanism.
